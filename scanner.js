@@ -1,4 +1,4 @@
-import { exec } from 'child_process';
+import { exec, spawn } from 'child_process';
 import { promisify } from 'util';
 import net from 'net';
 import dns from 'dns';
@@ -212,8 +212,102 @@ async function scanDevice(ip, progressCallback) {
   return openPorts;
 }
 
-// Resolve hostname via reverse DNS
-async function resolveHostname(ip) {
+// Discover device names via mDNS (dns-sd) — runs once and returns a map of IP → name
+// Run dns-sd with a timed kill — dns-sd is a continuous listener that never exits on its own.
+// We spawn it, collect stdout for `ms` milliseconds, then force-kill it and return the output.
+function runDnsSdTimed(args, ms = 4000) {
+  return new Promise((resolve) => {
+    let output = '';
+    const child = spawn('dns-sd', args, { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    child.stdout.on('data', (chunk) => { output += chunk.toString(); });
+    child.on('error', () => resolve(''));
+    child.on('close', () => resolve(output.replace(/\r\n/g, '\n')));
+    setTimeout(() => {
+      try { child.kill('SIGTERM'); } catch (e) { /* already dead */ }
+      // On Windows SIGTERM may not work — force kill after a brief grace period
+      setTimeout(() => {
+        try { child.kill('SIGKILL'); } catch (e) { /* already dead */ }
+      }, 500);
+    }, ms);
+  });
+}
+
+async function discoverMdnsNames() {
+  const mdnsMap = new Map(); // ip → { name, hostname }
+  const serviceTypes = [
+    '_ipp._tcp', '_printer._tcp', '_pdl-datastream._tcp',
+    '_http._tcp', '_airplay._tcp', '_raop._tcp',
+    '_smb._tcp', '_companion-link._tcp', '_rdp._tcp',
+    '_ssh._tcp', '_sftp-ssh._tcp', '_device-info._tcp',
+  ];
+
+  try {
+    // Phase 1: Browse all service types in parallel (4s each, all concurrent)
+    const browseResults = await Promise.all(serviceTypes.map(async (svcType) => {
+      const stdout = await runDnsSdTimed(['-B', svcType, 'local.'], 4000);
+      const instances = [];
+      for (const line of stdout.split('\n')) {
+        // Parse: "12:23:33.507  Add     2 13 local.  _ipp._tcp.  Canon TR7500 series"
+        const match = line.match(/^\s*[\d:.]+\s+Add\s+\d+\s+\d+\s+\S+\s+\S+\s+(.+)$/);
+        if (match) {
+          const instanceName = match[1].trim();
+          if (instanceName && !instances.includes(instanceName)) {
+            instances.push(instanceName);
+          }
+        }
+      }
+      return instances.map(name => ({ name, svcType }));
+    }));
+
+    // Deduplicate instance names (same device may appear under multiple service types)
+    const uniqueInstances = new Map(); // name → svcType (keep first service type found)
+    for (const results of browseResults) {
+      for (const { name, svcType } of results) {
+        if (!uniqueInstances.has(name)) {
+          uniqueInstances.set(name, svcType);
+        }
+      }
+    }
+
+    // Phase 2: Lookup each unique instance to get hostname → IP (3s each, all concurrent)
+    const lookupPromises = [];
+    for (const [instanceName, svcType] of uniqueInstances) {
+      lookupPromises.push((async () => {
+        const stdout = await runDnsSdTimed(['-L', instanceName, svcType, 'local.'], 3000);
+        // Parse: "Canon\032TR7500\032series._ipp._tcp.local. can be reached at CanonTR7550.local.:631"
+        const reachMatch = stdout.match(/can be reached at\s+(\S+?)\.local\.:\d+/);
+        if (reachMatch) {
+          const mdnsHostname = reachMatch[1];
+          // Phase 3: Resolve .local hostname to IP
+          const queryOut = await runDnsSdTimed(['-G', 'v4', `${mdnsHostname}.local.`], 3000);
+          const ipMatch = queryOut.match(/(\d+\.\d+\.\d+\.\d+)/);
+          if (ipMatch) {
+            const ip = ipMatch[1];
+            if (!mdnsMap.has(ip)) {
+              mdnsMap.set(ip, { name: instanceName, hostname: mdnsHostname });
+            }
+          }
+        }
+      })());
+    }
+
+    await Promise.all(lookupPromises);
+  } catch (e) {
+    console.warn('mDNS discovery error:', e.message);
+  }
+
+  return mdnsMap;
+}
+
+// Resolve hostname via reverse DNS, NetBIOS, or mDNS cache
+async function resolveHostname(ip, mdnsMap) {
+  // Check mDNS cache first (fastest, most reliable)
+  if (mdnsMap && mdnsMap.has(ip)) {
+    const mdns = mdnsMap.get(ip);
+    return mdns.name; // Friendly name like "Canon TR7500 series" or "Avital's MacBook Pro"
+  }
+
+  // Try reverse DNS
   try {
     const names = await dnsReverse(ip);
     if (names && names.length > 0) {
@@ -221,18 +315,22 @@ async function resolveHostname(ip) {
     }
   } catch (e) { /* ignore */ }
 
-  // Try NetBIOS name resolution on Windows
+  // Try NetBIOS name resolution on Windows (slow — 10s+ per host)
   try {
-    const { stdout } = await execAsync(`nbtstat -A ${ip}`, { timeout: 3000, windowsHide: true });
-    const match = stdout.match(/<00>\s+UNIQUE\s+Registered\s+(\S+)/);
-    if (match) return match[1];
-    // Alternative parse
+    const { stdout } = await execAsync(`nbtstat -A ${ip}`, { timeout: 12000, windowsHide: true });
     const lines = stdout.split('\n');
     for (const line of lines) {
-      const nbMatch = line.match(/^\s*(\S+)\s+<00>\s+UNIQUE/);
-      if (nbMatch) return nbMatch[1];
+      // Match: "    YOGA-X1G5      <00>  UNIQUE      Registered"
+      const nbMatch = line.match(/^\s+(\S+)\s+<00>\s+UNIQUE/);
+      if (nbMatch) {
+        const name = nbMatch[1].trim();
+        // Skip workgroup/domain names (they use GROUP, but double-check)
+        if (name && name !== '' && !line.includes('GROUP')) {
+          return name;
+        }
+      }
     }
-  } catch (e) { /* ignore */ }
+  } catch (e) { /* timeout or error — ignore */ }
 
   return null;
 }
@@ -286,9 +384,12 @@ export async function fullScan(onProgress) {
   const localNet = getLocalNetworkInfo();
   const thisHost = os.hostname();
 
-  // Phase 1: ARP discovery
-  if (onProgress) onProgress({ phase: 'discovery', message: 'Discovering devices via ARP table...', progress: 0 });
-  const arpDevices = await getArpTable();
+  // Phase 1: ARP discovery + mDNS discovery in parallel
+  if (onProgress) onProgress({ phase: 'discovery', message: 'Discovering devices via ARP and mDNS...', progress: 0 });
+  const [arpDevices, mdnsMap] = await Promise.all([
+    getArpTable(),
+    discoverMdnsNames(),
+  ]);
 
   const allDevices = [
     { ip: localNet.ip, mac: localNet.mac, type: 'dynamic', isThisDevice: true, hostname: thisHost },
@@ -316,7 +417,7 @@ export async function fullScan(onProgress) {
 
     // Run hostname resolution and port scan in parallel
     const [hostname, openPorts, isOnline] = await Promise.all([
-      dev.hostname ? Promise.resolve(dev.hostname) : resolveHostname(dev.ip),
+      dev.hostname ? Promise.resolve(dev.hostname) : resolveHostname(dev.ip, mdnsMap),
       scanDevice(dev.ip, (ip, port, open) => {
         if (onProgress) {
           onProgress({
