@@ -1,12 +1,27 @@
 {
   "name": "network-dashboard",
   "version": "1.0.0",
-  "description": "Home network device discovery dashboard",
+  "description": "Zero-dependency home network discovery dashboard — discovers devices via ARP, resolves hostnames through mDNS/NetBIOS/DNS, scans ports, and provides connection aids for RDP, SMB, SSH, VNC, and more.",
   "type": "module",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
     "dev": "node --watch server.js"
+  },
+  "keywords": [
+    "network",
+    "dashboard",
+    "discovery",
+    "arp",
+    "mdns",
+    "port-scanner",
+    "home-network",
+    "device-discovery"
+  ],
+  "author": "dewdad",
+  "license": "MIT",
+  "engines": {
+    "node": ">=18.0.0"
   },
   "dependencies": {
     "oui": "^12.0.0"
